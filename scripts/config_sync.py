@@ -530,6 +530,92 @@ def sha256_file(path: Path, within: Path | None = None) -> str | None:
     return h.hexdigest()
 
 
+def kit_presets(home: Path | None) -> dict[str, Any] | None:
+    """Only installations with local kit templates opt into bar adaptation."""
+    if home is None:
+        return None
+    presets = load_json(home / ".local/state/omarchy-setup-kit/bar-presets.json", within=home)
+    if not isinstance(presets, dict):
+        return None
+    for name in ("standard", "notch"):
+        bar = presets.get(name)
+        if not isinstance(bar, dict) or bar.get("id") != "micro.freebar" or not isinstance(bar.get("layout"), dict):
+            return None
+    return presets
+
+
+def kit_device_fields(data: dict[str, Any]):
+    """Match account fields by plugin, not by array index or layout section."""
+    plugins = data.get("plugins")
+    if isinstance(plugins, list):
+        for row in plugins:
+            if isinstance(row, dict) and isinstance(row.get("id"), str):
+                yield row["id"], row, "avatar"
+    bar = data.get("bar")
+    if not isinstance(bar, dict):
+        return
+    if bar.get("id") == "micro.freebar":
+        yield "micro.freebar", bar, "freePositionsNotch"
+    layout = bar.get("layout")
+    if isinstance(layout, dict):
+        for rows in layout.values():
+            if isinstance(rows, list):
+                for row in rows:
+                    if isinstance(row, dict) and row.get("id") == "tmn73.calendar":
+                        yield row["id"], row, "hiddenCalendars"
+
+
+def kit_shell_data(data: dict[str, Any], presets: dict[str, Any], local: dict[str, Any] | None = None) -> None:
+    """Map only known defaults. Keep real profile edits visible to Config Sync."""
+    keys = ("layout", "background", "freePositions", "freeInvertColors", "freeTrayOrder")
+
+    def matches(shell, preset):
+        bar = shell.get("bar")
+        if not isinstance(bar, dict) or bar.get("id") != "micro.freebar":
+            return False
+        # Ignore the account's calendar filter and the sync widget's own slot.
+        def signature(value):
+            selected = {k: value[k] for k in keys if k in value}
+            wrapper = {"bar": json.loads(json.dumps(selected))}
+            for _, row, key in kit_device_fields(wrapper):
+                row.pop(key, None)
+            return canonical_shell_data(wrapper)
+        return signature(bar) == signature(preset)
+
+    if local is None:
+        replace = matches(data, presets["notch"])
+        target = presets["standard"]
+    else:
+        replace = matches(local, presets["notch"]) and matches(data, presets["standard"])
+        target = presets["notch"]
+    if replace:
+        for key in keys:
+            if key in target:
+                data["bar"][key] = json.loads(json.dumps(target[key]))
+            else:
+                data["bar"].pop(key, None)
+    retained = {(pid, key): row[key] for pid, row, key in kit_device_fields(local or {}) if key in row}
+    for pid, row, key in kit_device_fields(data):
+        if (pid, key) in retained:
+            row[key] = retained[pid, key]
+        else:
+            row.pop(key, None)
+
+
+def kit_shell_bytes(payload: bytes | None, presets: dict[str, Any], local: dict[str, Any] | None) -> bytes:
+    try:
+        data = json.loads(payload or b"")
+    except (ValueError, UnicodeError) as exc:
+        raise SyncError("Invalid or oversized shell configuration.") from exc
+    if not isinstance(data, dict) or (local is not None and not isinstance(local, dict)):
+        raise SyncError("Expected a shell configuration object.")
+    kit_shell_data(data, presets, local)
+    result = (json.dumps(data, indent=2, ensure_ascii=False) + "\n").encode()
+    if len(result) > MAX_TEXT_FILE_BYTES:
+        raise SyncError("Adapted shell configuration is too large.")
+    return result
+
+
 def canonical_shell_bytes(path: Path, within: Path | None = None) -> bytes | None:
     """Hash shell.json without this plugin's bar entry.
 
@@ -541,6 +627,9 @@ def canonical_shell_bytes(path: Path, within: Path | None = None) -> bytes | Non
     data = load_json(path, default=None, within=within)
     if not isinstance(data, dict):
         return read_bytes_bound(path, within=within)
+    if within is not None and path == within / ".config/omarchy/shell.json":
+        if presets := kit_presets(within):
+            kit_shell_data(data, presets)
     return canonical_shell_json(data)
 
 
@@ -3045,6 +3134,8 @@ def merge_versions(ctx: Context, rel: str, base: bytes, local: bytes, repo: byte
             return None
         if not all(isinstance(p, dict) for p in parsed):
             return None
+        if presets := kit_presets(ctx.home):
+            kit_shell_data(parsed[1], presets)
         base_data, local_data, repo_data = (canonical_shell_data(p) for p in parsed)
         overlaps: list[str] = []
         merged = merge_json_values(base_data, local_data, repo_data, "", overlaps)
@@ -4428,6 +4519,15 @@ def copy_mapped_file(
             dst_name = dst.name
 
         def body(tmp_fd: int) -> None:
+            if item.get("path") == SHELL_REL:
+                home = dst_root if direction == "apply" else src_root
+                if presets := kit_presets(home):
+                    local = load_json(dst, default={}, within=home) if direction == "apply" else None
+                    adapted = kit_shell_bytes(_read_fd_capped(src_fd, MAX_TEXT_FILE_BYTES), presets, local)
+                    if budget is not None:
+                        budget.consume(len(adapted))
+                    _write_all(tmp_fd, adapted)
+                    return
             remaining = MAX_SYNC_FILE_BYTES + 1
             while True:
                 chunk = os.read(src_fd, min(1024 * 1024, remaining))
@@ -4648,7 +4748,7 @@ def extract_widget_entry(shell_data: Any) -> tuple[str | None, dict[str, Any] | 
         return None, None, -1
     bar = shell_data.get("bar") or {}
     layout = bar.get("layout") or {}
-    for section in ("left", "center", "right"):
+    for section in ("left", "center", "right", "centerBegin", "centerEnd", "tray"):
         entries = layout.get(section) or []
         for idx, entry in enumerate(entries):
             entry_id = entry.get("id") if isinstance(entry, dict) else entry
@@ -4729,7 +4829,11 @@ def write_merged_files(
             mode = stat.S_IMODE(st.st_mode) if stat.S_ISREG(st.st_mode) else 0o644
         except OSError:
             mode = 0o644
-        atomic_write_text(dest, plan["merged"].decode("utf-8"), mode=mode, within=root)
+        output = plan["merged"]
+        if item["path"] == SHELL_REL and (presets := kit_presets(ctx.home)):
+            local = load_json(dest, default={}, within=root) if direction == "apply" else None
+            output = kit_shell_bytes(output, presets, local)
+        atomic_write_text(dest, output.decode("utf-8"), mode=mode, within=root)
         done.append(item["path"])
     return done
 
