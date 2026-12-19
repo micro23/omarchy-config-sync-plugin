@@ -1518,6 +1518,22 @@ def referenced_local_helpers(ctx: Context, repo: Path) -> set[str]:
     return names
 
 
+def foreign_binary(path: Path, within: Path) -> bool:
+    """Never publish or apply a foreign ELF, even with Include machine-local."""
+    expected = {"x86_64": 62, "aarch64": 183}.get(os.uname().machine)
+    fd = _open_bound(path, within=within)
+    if fd is None:
+        return False
+    try:
+        head = os.read(fd, 20)
+        return head.startswith(b"\x7fELF") and (
+            len(head) != 20 or head[4:6] != b"\x02\x01"
+            or int.from_bytes(head[18:20], "little") != expected
+        )
+    finally:
+        os.close(fd)
+
+
 def collect_bin_names(ctx: Context, repo: Path) -> set[str]:
     """Repo helpers plus local ~/.local/bin files the config actually names.
 
@@ -2028,6 +2044,8 @@ def collect_inventory(ctx: Context, repo: Path) -> list[dict[str, Any]]:
 
     repo_bin = repo / "bin"
     for name in sorted(collect_bin_names(ctx, repo)):
+        if foreign_binary(repo_bin / name, repo) or foreign_binary(ctx.local_bin / name, ctx.home):
+            continue
         add(f"bin/{name}", ctx.local_bin / name, repo_bin / name, "bin")
 
     local_theme = ctx.theme_name_path

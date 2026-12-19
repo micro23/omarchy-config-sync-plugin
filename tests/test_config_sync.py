@@ -1017,6 +1017,28 @@ class KeycodeDuplicateTests(unittest.TestCase):
 
 
 class HelperScriptDiscoveryTests(unittest.TestCase):
+    def test_bin_inventory_excludes_foreign_elf_in_either_direction(self) -> None:
+        def header(machine: int) -> bytes:
+            return bytes.fromhex("7f454c460201") + bytes(12) + machine.to_bytes(2, "little")
+
+        for arch, native, foreign in (("aarch64", 183, 62), ("x86_64", 62, 183)):
+            with self.subTest(arch=arch), TempHome() as env:
+                repo = make_config_repo(env.home / "cfg")
+                env.ctx.local_bin.mkdir(parents=True, exist_ok=True)
+                (repo / "bin" / "remote-app").write_bytes(header(foreign))
+                (repo / "bin" / "native-app").write_bytes(header(native))
+                (repo / "bin" / "local-app").write_bytes(header(native))
+                (env.ctx.local_bin / "local-app").write_bytes(header(foreign))
+                (repo / "bin" / "truncated").write_bytes(header(native)[:8])
+                platform = os.uname_result(("Linux", "test", "", "", arch))
+                with patch.object(cs.os, "uname", return_value=platform):
+                    paths = {item["path"] for item in cs.collect_inventory(env.ctx, repo)}
+                self.assertIn("bin/native-app", paths)
+                self.assertIn("bin/useful-tool", paths)
+                self.assertNotIn("bin/remote-app", paths)
+                self.assertNotIn("bin/local-app", paths)
+                self.assertNotIn("bin/truncated", paths)
+
     def test_referenced_local_helper_is_offered_unrelated_bin_is_not(self) -> None:
         with TempHome() as env:
             repo = make_config_repo(env.home / "cfg")
